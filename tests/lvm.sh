@@ -2,6 +2,8 @@
 # Test of lvm-meta against PVs written by the LVM tools: a fresh PV, and one whose metadata has
 # been rewritten until it wraps around the end of the metadata area. What lvm-meta reads must be
 # the volume group of `vgcfgbackup`, with the PV and LV identifiers of `pvs` and `lvs`.
+# Then the metadata abb-restore writes to create a volume group again: the LVM tools must take it
+# (`pvcreate --restorefile`, `vgcfgrestore`) and give the volume group its original identifiers.
 # Nothing is activated: the device-mapper driver is not needed.
 # Usage: sudo tests/lvm.sh <work dir>
 set -euo pipefail
@@ -61,4 +63,19 @@ losetup -d "$LOOP"; LOOP=""
 
 new_vg lvmtest3 2m
 check lvmtest3
+losetup -d "$LOOP"; LOOP=""
+
+# abb-restore: the volume group of its test version, on a fresh partition.
+rm -f "$WORK/restore.img"
+truncate -s 300M "$WORK/restore.img"
+LOOP=$(losetup -f --show "$WORK/restore.img")
+(cd "$ROOT" && LVM_RESTORE_META="$WORK/restore.vg" LVM_RESTORE_PART_LEN=$((300 << 20)) LVM_RESTORE_PV="$LOOP" \
+    cargo test -q -p abb-restore metadata_to_file -- --ignored >/dev/null 2>&1)
+pvcreate -q -ff -y "$C" --uuid Pvpvpv-1111-2222-3333-4444-5555-pvpvpv --restorefile "$WORK/restore.vg" "$LOOP" >/dev/null 2>&1
+vgcfgrestore -q "$C" -f "$WORK/restore.vg" ubuntu-vg >/dev/null 2>&1
+got=$( { pvs "$C" --noheadings -o pv_uuid,pe_start --units b "$LOOP"; vgs "$C" --noheadings -o vg_uuid ubuntu-vg
+    lvs "$C" --noheadings -o lv_name,lv_uuid,seg_pe_ranges ubuntu-vg; } 2>/dev/null | xargs)
+want="Pvpvpv-1111-2222-3333-4444-5555-pvpvpv 1048576B Vgvgvg-1111-2222-3333-4444-5555-vgvgvg data Dddddd-1111-2222-3333-4444-5555-dddddd $LOOP:25-34 ubuntu-lv Lvlvlv-1111-2222-3333-4444-5555-lvlvlv $LOOP:0-24"
+[ "$got" = "$want" ] || { echo "FAIL restore: $got"; exit 1; }
+echo "ok abb-restore volume group"
 echo "all ok"

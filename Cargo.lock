@@ -34,6 +34,7 @@ dependencies = [
  "btrfs-image",
  "crossterm",
  "libc",
+ "lvm-meta",
  "lz4_flex",
  "ratatui",
  "serde_json",

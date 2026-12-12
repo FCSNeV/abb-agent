@@ -210,6 +210,9 @@ pub fn run(
     report: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
     let Layout { mut jobs, targets, tables } = layout(v, plan, locals)?;
+    // Volume groups to create once the disks are written: checked now, before anything is.
+    let lvm_targets = crate::lvm::targets(v, plan);
+    crate::lvm::preflight(&lvm_targets)?;
     let specials = if plan.exclude_subvolumes.is_empty() { vec![] } else { carve(&mut jobs, v) };
     let mode = plan.mode.code();
     let start = |s: &mut Server, ranges: &[Range]| s.start(task.device_id, task.task_id, v.id, mode, &crate::local::machine_uuid(), ranges);
@@ -279,10 +282,84 @@ pub fn run(
         .filter_map(|(disk, offset, dev, paths)| partition_device(v, locals, &devices, disk, offset, dev).map(|p| (p, paths)))
         .collect();
     drop(devices);
+    let result = result.and_then(|work| {
+        restore_lvm(server, &start, &lvm_targets, locals, cancel, report)?;
+        Ok(work)
+    });
     result.map(|mut work| {
         work.recreate = recreate;
         after_restore(plan, work, report)
     })
+}
+
+/// Creates the volume groups of `targets` on their restored partitions and writes the images of
+/// their logical volumes into them; the volume groups are deactivated again at the end.
+fn restore_lvm(
+    server: &mut Server,
+    start: &(dyn Fn(&mut Server, &[Range]) -> abb_proto::transport::Result<u64> + Sync),
+    targets: &[crate::lvm::Target],
+    locals: &[LocalDisk],
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut devices = Vec::new();
+    let mut jobs = Vec::new();
+    let res = (|| {
+        for t in targets {
+            let pv = t.pv_path(locals);
+            report(Event::Step(format!("Creating LVM volume group {} on {}", t.vg.name, pv.display())));
+            if !wait_for(&pv) {
+                return Err(format!("{} did not appear", pv.display()));
+            }
+            crate::lvm::create(t, locals, now).map_err(|e| format!("volume group {}: {e}", t.vg.name))?;
+            for lv in &t.vg.lvs {
+                let path = crate::lvm::lv_path(t.vg, &lv.name);
+                let Some((image_path, object_id)) = &lv.image else {
+                    report(Event::Warning(format!("{}: not in this version, created empty", path.display())));
+                    continue;
+                };
+                if !wait_for(&path) {
+                    return Err(format!("{} did not appear", path.display()));
+                }
+                report(Event::Step(format!("Logical volume {} ({}, {})", path.display(), if lv.fs.is_empty() { "?" } else { &lv.fs }, crate::local::size_str(lv.size))));
+                let file = open_excl(&path)?;
+                let size = device_size(&file).ok_or_else(|| format!("{}: size unknown", path.display()))?;
+                if size < lv.size {
+                    return Err(format!("{}: {size} bytes, the volume needs {}", path.display(), lv.size));
+                }
+                discard(&file, 0, size);
+                let range = Range {
+                    image_path: image_path.clone(),
+                    object_id: *object_id,
+                    disk_number: 0,
+                    partition_number: 0,
+                    alias_name: if lv.mount_path.is_empty() { path.display().to_string() } else { lv.mount_path.clone() },
+                    offset: 0,
+                    length: lv.size,
+                    done: 0,
+                };
+                jobs.push(Job { range, dev: Some(devices.len()), delta: 0, table: None, mirrors: vec![] });
+                devices.push(Device { path, file, disk: None });
+            }
+        }
+        report(Event::Step("Restoring the logical volumes".into()));
+        transfer(server, start, std::mem::take(&mut jobs), &devices, cancel, report)?;
+        for d in &devices {
+            d.file.sync_all().map_err(|e| format!("{}: {e}", d.path.display()))?;
+        }
+        Ok(())
+    })();
+    drop(devices);
+    for t in targets {
+        if let Err(e) = crate::lvm::deactivate(t.vg) {
+            report(Event::Warning(format!("volume group {}: {e}", t.vg.name)));
+        }
+    }
+    res
 }
 
 /// Checks that the server still has version `v` (and takes the password), for a restore whose

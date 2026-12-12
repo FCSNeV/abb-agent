@@ -5,6 +5,7 @@ mod btrfs;
 mod fs;
 mod gpt;
 mod local;
+mod lvm;
 mod plan;
 mod restore;
 mod server;
