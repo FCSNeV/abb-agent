@@ -10,6 +10,7 @@ dependencies = [
  "btrfs-image",
  "ext-image",
  "libc",
+ "lvm-meta",
  "lz4_flex",
  "serde",
  "serde_json",

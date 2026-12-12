@@ -161,6 +161,18 @@ fn main() {
                     p.mount_path
                 );
             }
+            for p in d.partitions.iter().filter(|p| p.fs == disk::Fs::Lvm) {
+                match disk::lvm(&d, p) {
+                    Ok(l) => {
+                        println!("  {}: VG {} ({}), extent {} bytes, metadata area {} bytes", p.name, l.vg.name, l.vg.id, l.vg.extent_size, l.mda_size);
+                        for lv in &l.lvs {
+                            let q = &lv.partitions[0];
+                            println!("    {} → {} {:>14} {:<6} {:<38} {:?}", q.name, lv.image_name(), lv.size, q.fs.name(), q.fs_uuid, q.mount_path);
+                        }
+                    }
+                    Err(e) => println!("  {}: LVM not backed up: {e}", p.name),
+                }
+            }
         }
         "bench" => {
             let limit = args.opt("--limit").map(|g| g.parse::<u64>().unwrap_or_else(|_| usage()) << 30);

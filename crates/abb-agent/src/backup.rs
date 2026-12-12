@@ -46,6 +46,8 @@ pub enum Skip {
     /// Not selected by the task's source type.
     NotSelected,
     Swap,
+    /// LVM physical volume whose logical volumes are images of their own (`disk::LvImage`).
+    LvmPv,
 }
 
 /// What the task asks to back up (the ABB "source type").
@@ -137,8 +139,9 @@ pub struct Interval {
     pub source: Source,
 }
 
-/// Disk intervals and volumes to prepare.
-fn plan(d: &Disk, volumes: &mut Vec<Partition>, sel: &Selection) -> Vec<Interval> {
+/// Disk intervals and volumes to prepare. `lvm_pvs`: partitions holding a PV whose logical volumes
+/// are backed up as images of their own.
+fn plan(d: &Disk, volumes: &mut Vec<Partition>, sel: &Selection, lvm_pvs: &[String]) -> Vec<Interval> {
     let mut out = Vec::new();
     let mut pos = 0;
     let gap = |s: u64, e: u64| Interval { start: s, end: e, kind: 3, part: None, source: Source::Raw };
@@ -149,6 +152,8 @@ fn plan(d: &Disk, volumes: &mut Vec<Partition>, sel: &Selection) -> Vec<Interval
         let vol = matches!(p.fs, Fs::Btrfs | Fs::Ext(_));
         let (kind, source) = if p.fs == Fs::Swap {
             (5, Source::Excluded(Skip::Swap))
+        } else if p.fs == Fs::Lvm && lvm_pvs.contains(&p.name) {
+            (5, Source::Excluded(Skip::LvmPv))
         } else if !sel.selects(p) {
             (5, Source::Excluded(Skip::NotSelected))
         } else if unreadable(p).is_some() {
@@ -268,13 +273,18 @@ pub fn alias(p: &Partition) -> String {
 /// `used`: bytes of each disk in use; `transfer`: bytes that this backup reads and sends (all
 /// of the used ones for a full backup, the changed ones for an incremental), the total of the
 /// console's progress bar.
-fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer: &[u64], incremental: bool, start_time: u64, run_name: &str) -> Json {
+#[allow(clippy::too_many_arguments)]
+fn spec(host: &crate::host::Host, disks: &[(Disk, Vec<Interval>)], lvm: &[disk::Lvm], used: &[u64], transfer: &[u64], incremental: bool, start_time: u64, run_name: &str) -> Json {
     let mut disk_layout = serde_json::Map::new();
     let mut mount_map = serde_json::Map::new();
     let mut images = Vec::new();
     let mut disk_images = Vec::new();
     let mut unsupported_volumes = Vec::new();
     for (n, (d, intervals)) in disks.iter().enumerate() {
+        // Logical volumes are images outside the disk layout, with disk and partition number -1
+        // (they come after the disks, whose numbers are thus 0, 1, …).
+        let lv = d.lv.is_some();
+        let disk_number = if lv { -1 } else { n as i64 };
         let mut parts = Vec::new();
         for p in &d.partitions {
             let excluded = is_excluded(intervals, p);
@@ -283,7 +293,7 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
                 "attribute": p.attribute(),
                 "bytes_per_sector": d.sector_size,
                 "device_name": format!("/dev/{}", p.name),
-                "disk_number": n,
+                "disk_number": disk_number,
                 "dummy_disk_length": "0",
                 "exclude_reason": if excluded { 6 } else { 0 },
                 "file_system": p.fs.name(),
@@ -301,20 +311,20 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
                 mount_map.insert(
                     p.mount_path.clone(),
                     json!({
-                        "alias_name": alias(p),
+                        "alias_name": if lv { String::new() } else { alias(p) },
                         "device_name": format!("/dev/{}", p.name),
-                        "disk_number": n,
+                        "disk_number": disk_number,
                         "fs_type": "",
                         "guest_mount_point": "",
                         "image_path": d.image_name(),
-                        "is_mbr": false,
+                        "is_mbr": lv,
                         "is_primary_partition": false,
                         "is_system": is_system(p),
                         "length": p.length.to_string(),
                         "mount_path": p.mount_path,
                         "object_id": 0,
                         "offset": p.offset.to_string(),
-                        "partition_number": p.number,
+                        "partition_number": if lv { -1 } else { p.number as i64 },
                         "target_partition_number": -1,
                         "valid_offset_length": true,
                         "volume_uuid": "",
@@ -325,7 +335,9 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
         for p in unsupported(d, intervals) {
             unsupported_volumes.push(json!({ "alias": alias(p), "uuid": p.fs_uuid }));
         }
-        disk_layout.insert(n.to_string(), Json::Array(parts));
+        if !lv {
+            disk_layout.insert(n.to_string(), Json::Array(parts));
+        }
 
         let excluded_length: u64 =
             intervals.iter().filter(|i| i.kind == 2 || i.kind == 3).map(|i| i.end - i.start).sum();
@@ -370,7 +382,7 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
             .collect();
         disk_images.push(json!({
             "disk_layout": d.layout,
-            "disk_number": n.to_string(),
+            "disk_number": disk_number.to_string(),
             "image_name": d.image_name(),
             "intervals": ivs,
             "need_upload": true,
@@ -379,19 +391,49 @@ fn spec(sess: &Session, disks: &[(Disk, Vec<Interval>)], used: &[u64], transfer:
     json!({
         "agent_version": abb_proto::transport::agent_build(),
         "device_spec": {
-            "cpu_number": sess.host.cpu_number,
+            "cpu_number": host.cpu_number,
             "disk_layout": disk_layout,
             "images": images,
             "is_bootable": is_bootable(disks),
             "is_system_mbr": true,
             "is_volume": false,
-            "memory_size": sess.host.memory_size,
+            "memory_size": host.memory_size,
             "mount_map": mount_map,
             "snapshot_start_time": start_time.to_string(),
             "unsupported_volumes": unsupported_volumes,
-            "volume_groups": [],
+            "volume_groups": lvm.iter().map(volume_group).collect::<Vec<_>>(),
         },
         "disk_images": disk_images,
+    })
+}
+
+/// A volume group as the official agent describes it in the device spec, for a restore to create
+/// it again. Sizes in bytes; the PV's size is the part after the area before its first extent.
+fn volume_group(l: &disk::Lvm) -> Json {
+    let vg = &l.vg;
+    let pv = &vg.pvs[0];
+    let pv_size = l.pv_length.saturating_sub(pv.pe_start);
+    let lvs: Vec<Json> = vg
+        .lvs
+        .iter()
+        .map(|lv| {
+            let fs = l
+                .lvs
+                .iter()
+                .find(|d| d.lv.as_ref().is_some_and(|i| i.lv == lv.name))
+                .map(|d| d.partitions[0].fs.name())
+                .unwrap_or_default();
+            json!({ "file_system": fs, "name": lv.name, "size": vg.lv_size(lv), "uuid": lv.id })
+        })
+        .collect();
+    json!({
+        "extent_size": vg.extent_size,
+        "logical_volumes": lvs,
+        "mda_size": l.mda_size,
+        "name": vg.name,
+        "physical_volumes": [{ "name": format!("/dev/{}", l.pv), "size": pv_size, "uuid": pv.id }],
+        "total_size": pv_size,
+        "uuid": vg.id,
     })
 }
 
@@ -646,12 +688,15 @@ pub fn in_progress() -> bool {
     matches!(flock(LOCK, false, false), Err(Error::Protocol(_)))
 }
 
-/// Disks with their intervals, and the partitions of the volumes to prepare.
-type Scan = (Vec<(Disk, Vec<Interval>)>, Vec<Partition>);
+/// Disks with their intervals, the partitions of the volumes to prepare, and the volume groups
+/// whose logical volumes are images of their own.
+type Scan = (Vec<(Disk, Vec<Interval>)>, Vec<Partition>, Vec<disk::Lvm>);
 
 /// Disks and volumes to back up for `sel`. Without `disks` in the configuration every internal
 /// disk is a candidate; disks without a GPT table are skipped (with a warning, and the backup is
-/// partial if they have partitions), and disks with nothing selected are not sent.
+/// partial if they have partitions), and disks with nothing selected are not sent. The logical
+/// volumes of the LVM physical volumes found on them are disks of their own, after the others; the
+/// disk of a PV is kept whenever one of its logical volumes is.
 fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
     let cfg = crate::config::get();
     let explicit = !cfg.disks.is_empty();
@@ -668,8 +713,8 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
     } else {
         disk::internal_disks()?
     };
-    let mut disks = Vec::new();
-    let mut volume_parts = Vec::new();
+    let mut scanned = Vec::new();
+    let mut lvm = Vec::new();
     let mut missed = false;
     let mut skipped = Vec::new();
     for n in names {
@@ -686,17 +731,52 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
             }
             Err(e) => return Err(Error::Protocol(format!("{n}: {e}"))),
         };
+        let mut pvs = Vec::new();
+        for p in d.partitions.iter().filter(|p| p.fs == Fs::Lvm) {
+            match disk::lvm(&d, p) {
+                Ok(l) => {
+                    pvs.push(p.name.clone());
+                    lvm.push((d.name.clone(), l));
+                }
+                Err(e) => eprintln!("{}: LVM volume group not backed up: {e}", alias(p)),
+            }
+        }
+        scanned.push((d, pvs));
+    }
+    // Plans a disk; `None` if nothing of it is selected.
+    let planned = |d: &Disk, pvs: &[String], keep: bool| {
         let mut parts = Vec::new();
-        let iv = plan(&d, &mut parts, sel);
-        for p in unsupported(&d, &iv) {
+        let iv = plan(d, &mut parts, sel, pvs);
+        for p in unsupported(d, &iv) {
             let why = unreadable(p).map_or_else(|| format!("{} not supported", p.fs.name()), str::to_string);
             eprintln!("{}: left out ({why}): partial backup", alias(p));
         }
-        let wanted = *sel == Selection::WholeDevice
+        let wanted = keep
+            || *sel == Selection::WholeDevice
             || iv.iter().any(|i| i.part.is_some() && !matches!(i.source, Source::Excluded(_)));
-        if !wanted {
-            continue;
+        wanted.then_some((iv, parts))
+    };
+    let mut lv_disks = Vec::new();
+    let mut needed = Vec::new();
+    for (pv_disk, l) in &lvm {
+        for d in &l.lvs {
+            if let Some(p) = planned(d, &[], false) {
+                lv_disks.push((d.clone(), p));
+                needed.push(pv_disk.clone());
+            }
         }
+    }
+    let mut chosen = Vec::new();
+    for (d, pvs) in &scanned {
+        if let Some(p) = planned(d, pvs, needed.contains(&d.name)) {
+            chosen.push((d.clone(), p));
+        }
+    }
+    let lvm: Vec<disk::Lvm> =
+        lvm.into_iter().filter(|(pv_disk, _)| chosen.iter().any(|(d, _)| d.name == *pv_disk)).map(|(_, l)| l).collect();
+    let mut disks = Vec::new();
+    let mut volume_parts = Vec::new();
+    for (d, (iv, parts)) in chosen.into_iter().chain(lv_disks) {
         // Volume indices are global across disks.
         let base = volume_parts.len();
         let iv = iv
@@ -722,9 +802,10 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
     if disks.is_empty() {
         return Err(Error::Protocol("nothing to back up".into()));
     }
-    let mut only: Vec<Disk> = disks.iter().map(|(d, _)| d.clone()).collect();
+    // Logical volumes keep the image named after them.
+    let mut only: Vec<Disk> = disks.iter().filter(|(d, _)| d.lv.is_none()).map(|(d, _)| d.clone()).collect();
     crate::state::image_names(&mut only);
-    for ((d, _), named) in disks.iter_mut().zip(only) {
+    for ((d, _), named) in disks.iter_mut().filter(|(d, _)| d.lv.is_none()).zip(only) {
         d.image = named.image;
     }
     let names: Vec<String> = disks.iter().map(|(d, _)| crate::disk::label(d)).collect();
@@ -733,7 +814,7 @@ fn scan_disks(sel: &Selection) -> Result<(Scan, bool)> {
         crate::ui::row("Not included", &skipped.join(", "));
     }
     crate::ui::row("Volumes", &sel.volumes());
-    Ok(((disks, volume_parts), missed))
+    Ok(((disks, volume_parts, lvm), missed))
 }
 
 fn remove_stale_snapshots(volume_parts: &[Partition]) {
@@ -752,7 +833,7 @@ pub fn startup_cleanup() {
     let Ok(Some(_lock)) = flock(LOCK, true, false) else { return };
     crate::volume::thaw_leftovers();
     match scan_disks(&Selection::WholeDevice) {
-        Ok(((_, parts), _)) => remove_stale_snapshots(&parts),
+        Ok(((_, parts, _), _)) => remove_stale_snapshots(&parts),
         Err(e) => eprintln!("cleaning up leftover snapshots: {e}"),
     }
 }
@@ -807,7 +888,7 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
     crate::ui::row("Server", &format!("{}:{} · user {}", sess.state.server, sess.state.port, sess.state.username));
     crate::ui::row("Task", &format!("#{task_id} {task_name}"));
 
-    let ((disks, volume_parts), missed) = scan_disks(&selection)?;
+    let ((disks, volume_parts, lvm), missed) = scan_disks(&selection)?;
     remove_stale_snapshots(&volume_parts);
 
     let base = sess.call(
@@ -898,7 +979,7 @@ fn run_locked(sess: &Session, trigger: Trigger) -> Result<()> {
         )?;
         Ok(())
     };
-    let outcome = run_inner(&job, &mut c, &task, start_time, &disks, &volume_parts, &tables, prev.as_deref(), &raws, version_id, missed, &check_complete);
+    let outcome = run_inner(&job, &mut c, &task, start_time, &disks, &lvm, &volume_parts, &tables, prev.as_deref(), &raws, version_id, missed, &check_complete);
     let status = match &outcome {
         Ok(true) => "complete",
         Ok(false) => "partial",
@@ -974,6 +1055,7 @@ fn run_inner(
     task: &TaskInfo,
     start_time: u64,
     disks: &[(Disk, Vec<Interval>)],
+    lvm: &[disk::Lvm],
     volume_parts: &[Partition],
     tables: &[Table],
     prev: Option<&[Option<Digests>]>,
@@ -1054,7 +1136,7 @@ fn run_inner(
         let to_read: u64 = transfer.iter().sum();
         crate::ui::step(crate::ui::Mark::Ok, &format!("{} to read{}", crate::ui::size(to_read), if prev.is_some() { " (blocks changed since the base version)" } else { "" }));
         job.log(c, LOG_UPLOAD_SPEC_START, None);
-        let spec = spec(sess, disks, &used, &transfer, prev.is_some(), start_time, &job.run_name);
+        let spec = spec(&sess.host, disks, lvm, &used, &transfer, prev.is_some(), start_time, &job.run_name);
         let mut spec_bytes = serde_json::to_string_pretty(&spec).unwrap().into_bytes();
         spec_bytes.push(b'\n');
         sess.call(
@@ -1118,7 +1200,7 @@ pub fn bench(names: Vec<String>, limit: Option<u64>, image: Option<&str>) -> Res
     let mut volume_parts = Vec::new();
     for n in names {
         let d = disk::scan(&n)?;
-        let iv = plan(&d, &mut volume_parts, &Selection::WholeDevice);
+        let iv = plan(&d, &mut volume_parts, &Selection::WholeDevice, &[]);
         disks.push((d, iv));
     }
     for (d, iv) in &disks {
@@ -1164,7 +1246,188 @@ mod tests {
     }
 
     fn disk(name: &str, parts: Vec<Partition>) -> Disk {
-        Disk { name: name.into(), image: name.into(), size: 4 << 30, sector_size: 512, layout: "GPT".into(), partitions: parts }
+        Disk { name: name.into(), image: name.into(), size: 4 << 30, sector_size: 512, layout: "GPT".into(), partitions: parts, lv: None }
+    }
+
+    /// Default Ubuntu layout: BIOS boot, /boot, and a PV whose one LV is `/`.
+    fn lvm_system() -> Scan {
+        let mut bios = part("zzsda1", 1, 1 << 20, Fs::None, "");
+        bios.length = 1 << 20;
+        bios.type_guid = disk::GUID_BIOS_BOOT.into();
+        let mut boot = part("zzsda2", 2, 2 << 20, Fs::Ext(4), "boot-uuid");
+        boot.mount_path = "/boot".into();
+        boot.mounts = vec!["/boot".into()];
+        let mut pv = part("zzsda3", 3, (2 << 20) + (1 << 30), Fs::Lvm, "");
+        pv.length = 3 << 30;
+        let sda = disk("zzsda", vec![bios, boot, pv]);
+        let meta = r#"ubuntu-vg {
+id = "Vgvgvg-1111-2222-3333-4444-5555-vgvgvg"
+seqno = 3
+format = "lvm2"
+status = ["RESIZEABLE", "READ", "WRITE"]
+extent_size = 8192
+physical_volumes {
+pv0 {
+id = "Pvpvpv-1111-2222-3333-4444-5555-pvpvpv"
+device = "/dev/zzsda3"
+dev_size = 6291456
+pe_start = 2048
+pe_count = 767
+}
+}
+logical_volumes {
+ubuntu-lv {
+id = "Lvlvlv-1111-2222-3333-4444-5555-lvlvlv"
+status = ["READ", "WRITE", "VISIBLE"]
+segment_count = 1
+segment1 {
+start_extent = 0
+extent_count = 512
+type = "striped"
+stripe_count = 1
+stripes = ["pv0", 0]
+}
+}
+}
+}
+contents = "Text Format Volume Group"
+version = 1
+"#;
+        let vg = lvm_meta::VolumeGroup::from_metadata(&lvm_meta::parse(meta.as_bytes()).unwrap()).unwrap();
+        let mut root = part("ubuntu-vg/ubuntu-lv", 0, 0, Fs::Ext(4), "root-uuid");
+        root.length = 2 << 30;
+        root.mount_path = "/".into();
+        root.mounts = vec!["/".into()];
+        let lv = Disk {
+            name: "dm-0".into(),
+            image: "ubuntu-vg=ubuntu-lv".into(),
+            size: 2 << 30,
+            sector_size: 512,
+            layout: "GPT".into(),
+            partitions: vec![root],
+            lv: Some(disk::LvImage { vg: "ubuntu-vg".into(), lv: "ubuntu-lv".into() }),
+        };
+        let lvm = vec![disk::Lvm { pv: "zzsda3".into(), pv_length: 3 << 30, mda_size: 1044480, vg, lvs: vec![lv.clone()] }];
+        let mut parts = Vec::new();
+        let iv = plan(&sda, &mut parts, &Selection::System, &["zzsda3".to_string()]);
+        let mut lv_parts = Vec::new();
+        let lv_iv: Vec<Interval> = plan(&lv, &mut lv_parts, &Selection::System, &[])
+            .into_iter()
+            .map(|mut i| {
+                if let Source::Vol(v) = i.source {
+                    i.source = Source::Vol(parts.len() + v);
+                }
+                i
+            })
+            .collect();
+        parts.extend(lv_parts);
+        (vec![(sda, iv), (lv, lv_iv)], parts, lvm)
+    }
+
+    fn keys(v: &Json) -> Vec<&str> {
+        let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort();
+        k
+    }
+
+    /// The device spec of an LVM system follows the official agent: the PV is part of the disk
+    /// layout but skipped in the disk's image, the LV is an image of its own outside the layout,
+    /// the mount map points `/` at it, and `volume_groups` describes the volume group.
+    #[test]
+    fn lvm_device_spec_like_the_official_agent() {
+        let (disks, parts, lvm) = lvm_system();
+        // Volumes: /boot and the LV; the PV is neither excluded nor unsupported.
+        assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["zzsda2", "ubuntu-vg/ubuntu-lv"]);
+        assert_eq!(skip_of(&disks[0].1, &disks[0].0.partitions[2]), Some(Skip::LvmPv));
+        assert!(unsupported(&disks[0].0, &disks[0].1).is_empty() && is_bootable(&disks));
+        let host = crate::host::Host {
+            device_uuid: String::new(),
+            host_name: String::new(),
+            os_name: String::new(),
+            kernel_version: String::new(),
+            time_zone: 0,
+            cpu_number: 2,
+            memory_size: 2048,
+        };
+        let size = 2u64 << 30;
+        let spec = spec(&host, &disks, &lvm, &[0, 0], &[0, 0], false, 1, "abb-1");
+        let ds = &spec["device_spec"];
+        assert_eq!(keys(&ds["disk_layout"]), ["0"]);
+        let pv = &ds["disk_layout"]["0"][2];
+        assert_eq!((pv["file_system"].as_str(), pv["attribute"].as_u64(), pv["is_excluded"].as_bool()), (Some("LVM2_member"), Some(0), Some(false)));
+        assert_eq!(ds["unsupported_volumes"], json!([]));
+        assert_eq!(ds["is_bootable"], json!(true));
+
+        let root = &ds["mount_map"]["/"];
+        // The fields of the official agent's entry for an LV.
+        assert_eq!(
+            keys(root),
+            ["alias_name", "device_name", "disk_number", "fs_type", "guest_mount_point", "image_path", "is_mbr", "is_primary_partition", "is_system", "length", "mount_path", "object_id", "offset", "partition_number", "target_partition_number", "valid_offset_length", "volume_uuid"]
+        );
+        assert_eq!(root["alias_name"], "");
+        assert_eq!(root["device_name"], "/dev/ubuntu-vg/ubuntu-lv");
+        assert_eq!(root["disk_number"], -1);
+        assert_eq!(root["image_path"], "ubuntu-vg=ubuntu-lv.img");
+        assert_eq!(root["is_mbr"], true);
+        assert_eq!(root["is_system"], true);
+        assert_eq!(root["length"], size.to_string());
+        assert_eq!(root["offset"], "0");
+        assert_eq!(root["partition_number"], -1);
+        assert_eq!(ds["mount_map"]["/boot"]["disk_number"], 0);
+
+        let images = spec["disk_images"].as_array().unwrap();
+        assert_eq!(images.len(), 2);
+        let sda_ivs = images[0]["intervals"].as_array().unwrap();
+        let pv_iv = sda_ivs.iter().find(|i| i["device_name"] == "/dev/zzsda3").unwrap();
+        assert_eq!((pv_iv["type"].as_u64(), pv_iv["file_system"].as_str()), (Some(5), Some("LVM2_member")));
+        let lv_img = &images[1];
+        assert_eq!((lv_img["image_name"].as_str(), lv_img["disk_number"].as_str(), lv_img["disk_layout"].as_str()), (Some("ubuntu-vg=ubuntu-lv.img"), Some("-1"), Some("GPT")));
+        let lv_ivs = lv_img["intervals"].as_array().unwrap();
+        assert_eq!(lv_ivs.len(), 1);
+        let iv = &lv_ivs[0];
+        assert_eq!(iv["type"], 1);
+        assert_eq!(iv["alias_name"], "/");
+        assert_eq!(iv["device_name"], "/dev/ubuntu-vg/ubuntu-lv");
+        assert_eq!(iv["is_system_drive"], true);
+        assert_eq!((iv["disk_start"].as_str(), iv["disk_end"].as_str()), (Some("0"), Some(size.to_string().as_str())));
+        assert_eq!(ds["images"][1]["image_name"], "ubuntu-vg=ubuntu-lv.img");
+
+        // As the official agent: PV size and total size without the area before the first extent.
+        let pv_size = (3u64 << 30) - (1 << 20);
+        assert_eq!(
+            ds["volume_groups"],
+            json!([{
+                "extent_size": 4 << 20,
+                "logical_volumes": [{ "file_system": "ext4", "name": "ubuntu-lv", "size": size, "uuid": "Lvlvlv-1111-2222-3333-4444-5555-lvlvlv" }],
+                "mda_size": 1044480,
+                "name": "ubuntu-vg",
+                "physical_volumes": [{ "name": "/dev/zzsda3", "size": pv_size, "uuid": "Pvpvpv-1111-2222-3333-4444-5555-pvpvpv" }],
+                "total_size": pv_size,
+                "uuid": "Vgvgvg-1111-2222-3333-4444-5555-vgvgvg",
+            }])
+        );
+    }
+
+    /// Without its volume group read (unsupported layout), a PV is left out as before: partial.
+    #[test]
+    fn unsupported_volume_group_is_partial() {
+        let (disks, ..) = lvm_system();
+        let sda = &disks[0].0;
+        let iv = plan(sda, &mut Vec::new(), &Selection::WholeDevice, &[]);
+        assert_eq!(skip_of(&iv, &sda.partitions[2]), Some(Skip::Unsupported));
+        assert_eq!(unsupported(sda, &iv).len(), 1);
+    }
+
+    /// Only the selected volumes of a logical volume's disk are sent, as for partitions: with
+    /// custom volumes not including `/`, the LV holding it is all skipped.
+    #[test]
+    fn logical_volumes_follow_the_selection() {
+        let (disks, ..) = lvm_system();
+        let lv = &disks[1].0;
+        let iv = plan(lv, &mut Vec::new(), &Selection::Custom(vec!["/srv".into()]), &[]);
+        assert_eq!(iv.iter().filter(|i| i.part.is_some()).map(|i| i.source).collect::<Vec<_>>(), [Source::Excluded(Skip::NotSelected)]);
+        let iv = plan(lv, &mut Vec::new(), &Selection::Custom(vec!["/".into()]), &[]);
+        assert_eq!(iv.iter().filter(|i| i.part.is_some()).map(|i| i.source).collect::<Vec<_>>(), [Source::Vol(0)]);
     }
 
     #[test]
@@ -1173,7 +1436,7 @@ mod tests {
         let mut ntfs = part("zzsda2", 2, 2 << 20, Fs::None, "");
         let mut ext = part("zzsda3", 3, 3 << 20, Fs::Ext(4), "u");
         let d = disk("zzsda", vec![esp.clone(), ntfs.clone(), ext.clone()]);
-        let sources = |d: &Disk| plan(d, &mut Vec::new(), &Selection::WholeDevice).iter().filter(|i| i.part.is_some()).map(|i| i.source).collect::<Vec<_>>();
+        let sources = |d: &Disk| plan(d, &mut Vec::new(), &Selection::WholeDevice, &[]).iter().filter(|i| i.part.is_some()).map(|i| i.source).collect::<Vec<_>>();
         // Unmounted: copied raw, ext as a volume.
         assert_eq!(sources(&d), [Source::Raw, Source::Raw, Source::Vol(0)]);
         // Mounted read-write: vfat still copied (checked afterwards), the unknown filesystem left
@@ -1262,7 +1525,7 @@ mod tests {
         for name in ["zzvda", "zzvdb"] {
             let d = disk(name, vec![part(&format!("{name}2"), 2, 1 << 20, Fs::Ext(4), "same")]);
             let mut mine = Vec::new();
-            let iv: Vec<Interval> = plan(&d, &mut mine, &Selection::WholeDevice)
+            let iv: Vec<Interval> = plan(&d, &mut mine, &Selection::WholeDevice, &[])
                 .into_iter()
                 .map(|mut i| {
                     if let Source::Vol(v) = i.source {

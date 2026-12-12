@@ -27,7 +27,8 @@ no kernel module and no Synology binaries.
 | **ext4** | ✅ | ✅ | mounted read-write too, the root filesystem included: frozen for an instant to capture the metadata |
 | **ext3**, **ext2** | ✅ | ✅ | as ext4 |
 | vfat (EFI system partition), BIOS boot | ✅ | ✅ | copied as they are; a mounted ESP that changes while read makes the backup partial |
-| XFS, LVM, LUKS, md-raid, multi-device btrfs | ❌ | | left out, the backup is reported as partial |
+| **LVM** (experimental) | ✅ | ✅ | one PV per volume group, linear logical volumes, each backed up as an image of its own as the official agent does; bare-metal restore not in `abb-restore` yet |
+| XFS, LUKS, md-raid, multi-device btrfs; LVM thin, raid, mirror, striped or on several PVs | ❌ | | left out, the backup is reported as partial |
 
 Disks must use GPT partition tables.
 
@@ -388,10 +389,15 @@ Things that do not work yet, or have not been tested:
   backup and bare-metal restore ([#6](https://github.com/rylos/abb-agent/issues/6)). Other
   distributions (Debian, Ubuntu, openSUSE…) and other ABB versions should work but have not been
   verified.
-- **Backup:** XFS, LVM, LUKS, md-raid and multi-device btrfs are left out of the image (the backup
-  is reported as partial). So is any other filesystem the agent does not read (NTFS, f2fs, exFAT…)
+- **Backup:** XFS, LUKS, md-raid and multi-device btrfs are left out of the image (the backup
+  is reported as partial). So is LVM other than one PV per volume group with linear logical
+  volumes, all of them active. So is any other filesystem the agent does not read (NTFS, f2fs, exFAT…)
   while it is mounted read-write or held by the kernel; unmounted, it is copied as it is. MBR disks
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
+- **LVM** is new: each logical volume is an image of its own (`<vg>=<lv>.img`) and the PV is left
+  out of its disk's image, with the volume group described in the device spec, as the official
+  agent does. `abb-restore` does not create the volume group again yet; whether Synology's
+  recovery media and file browsing in the portal handle these backups is being verified.
 - **Excluded btrfs subvolumes** are left out by editing their parent directory in the image. When
   that directory shares its metadata with snapshots of other tools (snapper or btrbk snapshots of
   the parent subvolume), editing it would change those snapshots too: the exclusion is then given
