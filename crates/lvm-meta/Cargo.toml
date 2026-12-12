@@ -1,0 +1,9 @@
+[package]
+name = "lvm-meta"
+version = "0.2.23"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Read-only LVM2 reader for raw block devices: PV label, metadata area and volume group layout"
+
+[dependencies]
