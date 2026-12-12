@@ -82,9 +82,12 @@ impl Partition {
         if self.mount_path.is_empty() { self.busy } else { !self.read_only }
     }
 
-    /// `attribute` mask of the device spec (1 normal, |8 ESP, |0x40 BIOS boot).
+    /// `attribute` mask of the device spec (1 normal, |8 ESP, |0x40 BIOS boot; 0 for an LVM
+    /// physical volume, as the official agent reports it).
     pub fn attribute(&self) -> u32 {
-        if self.is_esp() {
+        if self.fs == Fs::Lvm {
+            0
+        } else if self.is_esp() {
             9
         } else if self.is_bios_boot() {
             65
@@ -107,6 +110,32 @@ pub struct Disk {
     pub layout: String,
     /// Sorted by offset.
     pub partitions: Vec<Partition>,
+    /// The disk is an LVM logical volume (see [`LvImage`]).
+    pub lv: Option<LvImage>,
+}
+
+/// A logical volume backed up as an image of its own, as the official agent does: the image is
+/// `<vg>=<lv>.img` and holds the LV as one volume at offset 0 (a [`Disk`] whose only
+/// [`Partition`] is named `<vg>/<lv>`, so that its device is `/dev/<vg>/<lv>`). The PV it lies on
+/// is left out of its disk's image; the device spec describes the volume group instead, from
+/// which a restore creates it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LvImage {
+    pub vg: String,
+    pub lv: String,
+}
+
+/// A volume group whose logical volumes are backed up as images.
+#[derive(Clone, Debug)]
+pub struct Lvm {
+    /// The partition holding its one PV ("sda3").
+    pub pv: String,
+    pub pv_length: u64,
+    /// Size of the PV's metadata area.
+    pub mda_size: u64,
+    pub vg: lvm_meta::VolumeGroup,
+    /// The LVs, in the order of the metadata.
+    pub lvs: Vec<Disk>,
 }
 
 impl Disk {
@@ -133,6 +162,9 @@ fn read_u64(p: impl AsRef<Path>) -> std::io::Result<u64> {
 /// A disk as `status` and the backup view show it: `nvme0n1 (931.5 GiB)`, plus `· system` when
 /// it holds `/`.
 pub fn label(d: &Disk) -> String {
+    if let Some(lv) = &d.lv {
+        return format!("{}/{} ({}, LVM)", lv.vg, lv.lv, crate::ui::size(d.size));
+    }
     let system = system_disk().is_ok_and(|s| s == d.name);
     format!("{} ({}){}", d.name, crate::ui::size(d.size), if system { " · system" } else { "" })
 }
@@ -354,29 +386,119 @@ pub fn scan(name: &str) -> std::io::Result<Disk> {
         let offset = read_u64(psys.join("start"))? * 512;
         let length = read_u64(psys.join("size"))? * 512;
         let type_guid = gpt.iter().find(|(n, _)| *n == number).map(|(_, g)| g.clone()).unwrap_or_default();
-        let (fs, fs_uuid) = probe_fs(&dev, offset, length)?;
-        let pdev = PathBuf::from(format!("/dev/{pname}"));
-        let mine = mounts_of(&mounts, &read_trim(psys.join("dev")).unwrap_or_default(), &pdev);
-        let read_only = mine.iter().all(|m| m.super_options.split(',').any(|o| o == "ro"));
-        let busy = mine.is_empty() && claimed(&pdev);
-        let mut targets: Vec<&str> = mine.iter().map(|m| m.target.as_str()).collect();
-        targets.sort_by_key(|t| (*t != "/", t.len()));
-        partitions.push(Partition {
-            name: pname,
-            number,
-            offset,
-            length,
-            type_guid,
-            fs,
-            fs_uuid,
-            mount_path: targets.first().map(|t| t.to_string()).unwrap_or_default(),
-            mounts: targets.iter().map(|t| t.to_string()).collect(),
-            read_only,
-            busy,
-        });
+        let devnum = read_trim(psys.join("dev")).unwrap_or_default();
+        partitions.push(partition(&dev, &mounts, pname, &devnum, number, offset, length, type_guid)?);
     }
     partitions.sort_by_key(|p| p.offset);
-    Ok(Disk { name: name.to_string(), image: name.to_string(), size, sector_size, layout: "GPT".into(), partitions })
+    Ok(Disk { name: name.to_string(), image: name.to_string(), size, sector_size, layout: "GPT".into(), partitions, lv: None })
+}
+
+/// Partition `pname` of the device read by `dev`, at `offset`: filesystem and mounts.
+#[allow(clippy::too_many_arguments)]
+fn partition(dev: &Device, mounts: &[Mount], pname: String, devnum: &str, number: u32, offset: u64, length: u64, type_guid: String) -> std::io::Result<Partition> {
+    let (fs, fs_uuid) = probe_fs(dev, offset, length)?;
+    let pdev = PathBuf::from(format!("/dev/{pname}"));
+    let mine = mounts_of(mounts, devnum, &pdev);
+    let read_only = mine.iter().all(|m| m.super_options.split(',').any(|o| o == "ro"));
+    let busy = mine.is_empty() && claimed(&pdev);
+    let mut targets: Vec<&str> = mine.iter().map(|m| m.target.as_str()).collect();
+    targets.sort_by_key(|t| (*t != "/", t.len()));
+    Ok(Partition {
+        name: pname,
+        number,
+        offset,
+        length,
+        type_guid,
+        fs,
+        fs_uuid,
+        mount_path: targets.first().map(|t| t.to_string()).unwrap_or_default(),
+        mounts: targets.iter().map(|t| t.to_string()).collect(),
+        read_only,
+        busy,
+    })
+}
+
+/// Reads a PV through the disk's device.
+struct PvDevice<'a>(&'a Device);
+
+impl lvm_meta::Source for PvDevice<'_> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+}
+
+/// Device-mapper devices set up by LVM: (kernel name "dm-0", VG id, LV id, suffix), the suffix
+/// being empty for the device of an LV itself and e.g. "-cow" for internal ones.
+fn lvm_devices() -> Vec<(String, String, String, String)> {
+    let Ok(dir) = fs::read_dir("/sys/block") else { return Vec::new() };
+    let mut out: Vec<_> = dir
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.starts_with("dm-"))
+        .filter_map(|n| {
+            let uuid = read_trim(Path::new("/sys/block").join(&n).join("dm/uuid")).ok()?;
+            let (vg, lv, suffix) = lvm_meta::parse_dm_uuid(&uuid)?;
+            Some((n, vg, lv, suffix.to_string()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The volume group on partition `p` of disk `d` (an LVM physical volume), with its logical
+/// volumes as disks of their own, or why it cannot be backed up that way: a layout `lvm-meta`
+/// does not describe exactly (several PVs, thin, raid…), or an LV that is not active.
+pub fn lvm(d: &Disk, p: &Partition) -> Result<Lvm, String> {
+    let dev = Device::open_at(&d.device(), p.offset).map_err(|e| e.to_string())?;
+    let label = lvm_meta::read_pv(&PvDevice(&dev)).map_err(|e| e.to_string())?.ok_or("no LVM label")?;
+    let vg = label.volume_group().map_err(|e| e.to_string())?.ok_or("PV of no volume group")?;
+    vg.check_supported().map_err(|e| e.to_string())?;
+    let mda_size = label.metadata_areas.iter().find(|a| a.text.is_some()).map(|a| a.size).unwrap_or_default();
+    let devices = lvm_devices();
+    let mounts = mounts().map_err(|e| e.to_string())?;
+    let mut lvs = Vec::new();
+    for lv in &vg.lvs {
+        let what = format!("LV {}/{}", vg.name, lv.name);
+        let dm = devices
+            .iter()
+            .find(|(_, g, l, suffix)| *g == vg.id && *l == lv.id && suffix.is_empty())
+            .map(|(n, ..)| n.as_str())
+            .ok_or_else(|| format!("{what} is not active"))?;
+        // The device must sit on this very partition (a clone of the disk could carry the same ids).
+        let below = Path::new("/sys/block").join(dm).join("slaves").join(&p.name);
+        if !below.exists() {
+            return Err(format!("{what} ({dm}) is not on {}", p.name));
+        }
+        let disk = scan_lv(dm, &vg.name, &lv.name, &mounts).map_err(|e| format!("{what}: {e}"))?;
+        if disk.size != vg.lv_size(lv) {
+            return Err(format!("{what}: {dm} has {} bytes, the metadata {}", disk.size, vg.lv_size(lv)));
+        }
+        lvs.push(disk);
+    }
+    Ok(Lvm { pv: p.name.clone(), pv_length: p.length, mda_size, vg, lvs })
+}
+
+/// The logical volume `vg`/`lv` on device-mapper device `dm`, as a disk with one volume.
+fn scan_lv(dm: &str, vg: &str, lv: &str, mounts: &[Mount]) -> std::io::Result<Disk> {
+    let sys = Path::new("/sys/block").join(dm);
+    let sector_size = read_u64(sys.join("queue/logical_block_size"))? as u32;
+    let size = read_u64(sys.join("size"))? * 512;
+    let dev = Device::open(&Path::new("/dev").join(dm))?;
+    let pname = format!("{vg}/{lv}");
+    // The volume is read through /dev/<vg>/<lv>, the name the device spec gives it.
+    if !Path::new("/dev").join(&pname).exists() {
+        return Err(std::io::Error::other(format!("no /dev/{pname} (created by udev)")));
+    }
+    let devnum = read_trim(sys.join("dev")).unwrap_or_default();
+    let part = partition(&dev, mounts, pname, &devnum, 0, 0, size, String::new())?;
+    Ok(Disk {
+        name: dm.to_string(),
+        image: format!("{vg}={lv}"),
+        size,
+        sector_size,
+        layout: "GPT".into(),
+        partitions: vec![part],
+        lv: Some(LvImage { vg: vg.to_string(), lv: lv.to_string() }),
+    })
 }
 
 fn guid(b: &[u8]) -> String {
