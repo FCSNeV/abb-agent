@@ -261,6 +261,7 @@ impl Plan {
                 }
             }
         }
+        errs.extend(crate::lvm::check(v, self));
         errs
     }
 }
@@ -320,7 +321,7 @@ pub(crate) mod tests {
             gpt: true,
             partitions: vec![part(1, MIB, 30 * GIB, "/data", 0)],
         };
-        Version { id: 7, time: 0, bootable: true, disks: vec![sys, data] }
+        Version { id: 7, time: 0, bootable: true, disks: vec![sys, data], volume_groups: vec![] }
     }
 
     pub(crate) fn local(name: &str, size: u64) -> LocalDisk {

@@ -82,11 +82,52 @@ impl Disk {
     }
 }
 
+/// A logical volume of a [`VolumeGroup`], backed up as an image of its own (`<vg>=<lv>.img`).
+#[derive(Clone, Debug)]
+pub struct LogicalVolume {
+    pub name: String,
+    pub uuid: String,
+    pub size: u64,
+    pub fs: String,
+    /// Mount path on the original machine, if the mount map has it.
+    pub mount_path: String,
+    /// Its image on the server: (path, object id); `None` if the version has none (left out).
+    pub image: Option<(String, u64)>,
+}
+
+/// An LVM volume group with one PV, as the device spec describes it (`volume_groups`).
+#[derive(Clone, Debug)]
+pub struct VolumeGroup {
+    pub name: String,
+    pub uuid: String,
+    pub extent_size: u64,
+    pub mda_size: u64,
+    /// Device of the PV on the original machine ("/dev/sda3"): the partition it was on.
+    pub pv_device: String,
+    pub pv_uuid: String,
+    /// Bytes from the first extent to the end of the PV.
+    pub pv_size: u64,
+    pub lvs: Vec<LogicalVolume>,
+}
+
+impl VolumeGroup {
+    /// Image name of one of its logical volumes, as the agents name it.
+    pub fn image_name(&self, lv: &str) -> String {
+        format!("{}={lv}.img", self.name)
+    }
+
+    /// Holds a volume needed to boot (`/` or `/boot`).
+    pub fn is_system(&self) -> bool {
+        self.lvs.iter().any(|l| matches!(l.mount_path.as_str(), "/" | "/boot"))
+    }
+}
+
 pub struct Version {
     pub id: u64,
     pub time: u64,
     pub bootable: bool,
     pub disks: Vec<Disk>,
+    pub volume_groups: Vec<VolumeGroup>,
 }
 
 impl Version {
@@ -106,9 +147,10 @@ impl Version {
                 .iter()
                 .map(|o| (string(o, "file_path"), int(o, "object_id"), int(o, "file_size")))
                 .collect();
-            if let Some(disks) = disks(&spec, &objects) {
+            let Some(volume_groups) = volume_groups(&spec, &objects) else { continue };
+            if let Some(disks) = disks(&spec, &objects, &volume_groups) {
                 let bootable = v.get("other_spec").is_none_or(|o| int(o, "is_bootable") == 1);
-                out.push(Version { id, time: int(v, "time_start"), bootable, disks });
+                out.push(Version { id, time: int(v, "time_start"), bootable, disks, volume_groups });
             }
         }
         out
@@ -128,15 +170,59 @@ fn text(v: &Json) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
+/// Volume groups of a device spec file, with the images of their logical volumes. `None` if one
+/// is not described well enough to be created again (one PV, sizes in whole extents).
+pub(crate) fn volume_groups(doc: &Json, objects: &[(String, u64, u64)]) -> Option<Vec<VolumeGroup>> {
+    let spec = &doc["device_spec"];
+    let mut out = Vec::new();
+    for g in spec["volume_groups"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let [pv] = g["physical_volumes"].as_array()?.as_slice() else { return None };
+        let mut vg = VolumeGroup {
+            name: text(&g["name"]),
+            uuid: text(&g["uuid"]),
+            extent_size: num(&g["extent_size"]),
+            mda_size: num(&g["mda_size"]),
+            pv_device: text(&pv["name"]),
+            pv_uuid: text(&pv["uuid"]),
+            pv_size: num(&pv["size"]),
+            lvs: Vec::new(),
+        };
+        if vg.name.is_empty() || vg.extent_size == 0 || vg.pv_device.is_empty() {
+            return None;
+        }
+        for l in g["logical_volumes"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            let name = text(&l["name"]);
+            let image_name = vg.image_name(&name);
+            let image = objects.iter().find(|(p, _, _)| p.rsplit('/').next() == Some(image_name.as_str())).map(|(p, o, _)| (p.clone(), *o));
+            let mount_path = spec["mount_map"]
+                .as_object()
+                .and_then(|m| m.values().find(|e| text(&e["image_path"]) == image_name))
+                .map(|e| text(&e["mount_path"]))
+                .unwrap_or_default();
+            let size = num(&l["size"]);
+            if size == 0 || !size.is_multiple_of(vg.extent_size) {
+                return None;
+            }
+            vg.lvs.push(LogicalVolume { name, uuid: text(&l["uuid"]), size, fs: text(&l["file_system"]), mount_path, image });
+        }
+        out.push(vg);
+    }
+    Some(out)
+}
+
 /// Disks of a device spec file. `objects` are (file path, object id, size) of the version's
-/// images.
-fn disks(doc: &Json, objects: &[(String, u64, u64)]) -> Option<Vec<Disk>> {
+/// images. The images of logical volumes are not disks (see [`volume_groups`]).
+pub(crate) fn disks(doc: &Json, objects: &[(String, u64, u64)], vgs: &[VolumeGroup]) -> Option<Vec<Disk>> {
     let spec = &doc["device_spec"];
     let images = spec["images"].as_array()?;
     let layout = spec["disk_layout"].as_object()?;
+    let lv_images: Vec<String> = vgs.iter().flat_map(|g| g.lvs.iter().map(|l| g.image_name(&l.name))).collect();
     let mut out = Vec::new();
     for (n, img) in images.iter().enumerate() {
         let name = text(&img["image_name"]);
+        if lv_images.contains(&name) {
+            continue;
+        }
         let (path, object_id, size) = objects.iter().find(|(p, _, _)| p.rsplit('/').next() == Some(&name))?.clone();
         let parts = layout.get(&n.to_string()).and_then(Json::as_array).cloned().unwrap_or_default();
         let mut partitions: Vec<Partition> = parts
@@ -192,8 +278,70 @@ fn disks(doc: &Json, objects: &[(String, u64, u64)]) -> Option<Vec<Disk>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A device spec as the official agent (and abb-agent) writes it for the default Ubuntu
+    /// layout: the PV in the disk layout, the LV as an image of its own.
+    pub(crate) fn lvm_doc() -> Json {
+        serde_json::json!({
+            "device_spec": {
+                "images": [
+                    {"image_name": "sda.img", "length": "42949672960"},
+                    {"image_name": "ubuntu-vg=ubuntu-lv.img", "length": "20963131392"},
+                ],
+                "disk_layout": {"0": [
+                    {"partition_number": 1, "offset": "1048576", "length": "1048576", "attribute": 65, "device_name": "/dev/sda1", "bytes_per_sector": 512},
+                    {"partition_number": 2, "offset": "2097152", "length": "2147483648", "attribute": 1, "mount_path": "/boot", "file_system": "ext4", "device_name": "/dev/sda2"},
+                    {"partition_number": 3, "offset": "2149580800", "length": "40797028352", "attribute": 0, "file_system": "LVM2_member", "device_name": "/dev/sda3", "alias_name": "/dev/sda3"},
+                ]},
+                "mount_map": {
+                    "/": {"device_name": "/dev/ubuntu-vg/ubuntu-lv", "disk_number": -1, "image_path": "ubuntu-vg=ubuntu-lv.img", "mount_path": "/", "partition_number": -1},
+                    "/boot": {"device_name": "/dev/sda2", "disk_number": 0, "image_path": "sda.img", "mount_path": "/boot", "partition_number": 2},
+                },
+                "volume_groups": [{
+                    "extent_size": 4194304,
+                    "logical_volumes": [{"file_system": "ext4", "name": "ubuntu-lv", "size": 20963131392u64, "uuid": "Lvlvlv-1111-2222-3333-4444-5555-lvlvlv"}],
+                    "mda_size": 1044480,
+                    "name": "ubuntu-vg",
+                    "physical_volumes": [{"name": "/dev/sda3", "size": 40795979776u64, "uuid": "Pvpvpv-1111-2222-3333-4444-5555-pvpvpv"}],
+                    "total_size": 40795979776u64,
+                    "uuid": "Vgvgvg-1111-2222-3333-4444-5555-vgvgvg",
+                }],
+            },
+            "disk_images": [
+                {"image_name": "sda.img", "disk_number": "0", "disk_layout": "GPT"},
+                {"image_name": "ubuntu-vg=ubuntu-lv.img", "disk_number": "-1", "disk_layout": "GPT"},
+            ],
+        })
+    }
+
+    pub(crate) fn lvm_objects() -> Vec<(String, u64, u64)> {
+        vec![("v/sda.img".into(), 1, 42949672960), ("v/ubuntu-vg=ubuntu-lv.img".into(), 2, 20963131392)]
+    }
+
+    #[test]
+    fn logical_volumes_are_not_disks() {
+        let (doc, objects) = (lvm_doc(), lvm_objects());
+        let vgs = volume_groups(&doc, &objects).unwrap();
+        let disks = disks(&doc, &objects, &vgs).unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].name(), "sda");
+        assert_eq!(disks[0].partitions[2].fs, "LVM2_member");
+        let [vg] = vgs.as_slice() else { panic!() };
+        assert_eq!((vg.name.as_str(), vg.pv_device.as_str(), vg.pv_size), ("ubuntu-vg", "/dev/sda3", 40795979776));
+        let lv = &vg.lvs[0];
+        assert_eq!((lv.name.as_str(), lv.mount_path.as_str(), lv.size), ("ubuntu-lv", "/", 20963131392));
+        assert_eq!(lv.image, Some(("v/ubuntu-vg=ubuntu-lv.img".into(), 2)));
+        assert!(vg.is_system());
+        // A version without the LV's image: the volume group is known, its LV has no image.
+        let vgs = volume_groups(&doc, &objects[..1]).unwrap();
+        assert_eq!(vgs[0].lvs[0].image, None);
+        // Sizes not in whole extents: not described well enough.
+        let mut bad = lvm_doc();
+        bad["device_spec"]["volume_groups"][0]["logical_volumes"][0]["size"] = serde_json::json!(1000);
+        assert!(volume_groups(&bad, &objects).is_none());
+    }
 
     #[test]
     fn empty_partitions_left_out() {
@@ -207,7 +355,7 @@ mod tests {
                 ]},
             },
         });
-        let disks = disks(&doc, &[("v/sda.img".into(), 1, 1 << 30)]).unwrap();
+        let disks = disks(&doc, &[("v/sda.img".into(), 1, 1 << 30)], &[]).unwrap();
         assert_eq!(disks[0].partitions.iter().map(|p| p.number).collect::<Vec<_>>(), vec![2]);
     }
 }

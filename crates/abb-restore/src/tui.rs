@@ -997,7 +997,7 @@ mod screenshots {
             gpt: true,
             partitions: vec![part(1, 1 << 20, 1000204886016 - (2 << 20), "/data", "ext4", 0)],
         };
-        Version { id, time, bootable: true, disks: vec![nvme, sda] }
+        Version { id, time, bootable: true, disks: vec![nvme, sda], volume_groups: vec![] }
     }
 
     fn local(name: &str, size: u64, model: &str, busy: Option<&str>) -> LocalDisk {

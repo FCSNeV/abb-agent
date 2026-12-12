@@ -27,7 +27,7 @@ no kernel module and no Synology binaries.
 | **ext4** | ✅ | ✅ | mounted read-write too, the root filesystem included: frozen for an instant to capture the metadata |
 | **ext3**, **ext2** | ✅ | ✅ | as ext4 |
 | vfat (EFI system partition), BIOS boot | ✅ | ✅ | copied as they are; a mounted ESP that changes while read makes the backup partial |
-| **LVM** (experimental) | ✅ | ✅ | one PV per volume group, linear logical volumes, each backed up as an image of its own as the official agent does; bare-metal restore not in `abb-restore` yet |
+| **LVM** (experimental) | ✅ | ✅ | one PV per volume group, linear logical volumes, each backed up as an image of its own as the official agent does; `abb-restore` creates the volume group again (entire device) |
 | XFS, LUKS, md-raid, multi-device btrfs; LVM thin, raid, mirror, striped or on several PVs | ❌ | | left out, the backup is reported as partial |
 
 Disks must use GPT partition tables.
@@ -396,7 +396,10 @@ Things that do not work yet, or have not been tested:
   are not supported. btrfs quota groups are not updated for excluded subvolumes.
 - **LVM** is new: each logical volume is an image of its own (`<vg>=<lv>.img`) and the PV is left
   out of its disk's image, with the volume group described in the device spec, as the official
-  agent does. `abb-restore` does not create the volume group again yet; whether Synology's
+  agent does. `abb-restore` (entire device) creates the volume group again with its original
+  identifiers, with the LVM tools of the live system (`pvcreate`, `vgcfgrestore`), the logical
+  volumes one after the other from the first extent, and writes them; it does not restore single
+  logical volumes, and refuses the system-volumes mode when `/` is on LVM. Whether Synology's
   recovery media and file browsing in the portal handle these backups is being verified.
 - **Excluded btrfs subvolumes** are left out by editing their parent directory in the image. When
   that directory shares its metadata with snapshots of other tools (snapper or btrbk snapshots of
