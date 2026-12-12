@@ -9,6 +9,7 @@ Thanks for helping. A few notes to make it smooth.
 | `crates/abb-proto` | wire format and transport for the ABB agent protocol (TLS with certificate pinning) |
 | `crates/btrfs-image` | read-only btrfs parser on the raw device: chunk map, tree walks with verification, used-block map, snapshots, capture, change fingerprints, copy-on-read tree edits for subvolume exclusion |
 | `crates/ext-image` | read-only ext2/3/4 used-block map |
+| `crates/lvm-meta` | read-only LVM2 reader: PV label, metadata area, volume group layout |
 | `crates/abb-agent` | the agent: CLI, service, schedule, device description, upload stream |
 | `crates/abb-restore` | bare-metal restore for live systems: recovery protocol, disk mapping, GPT, text interface |
 
@@ -30,6 +31,8 @@ argument:
 - `tests/exclude.sh <dir>` excludes a subvolume (with a nested one and a snapshot) under write
   load; the image must pass `btrfs check`, drop the subvolumes on mount, and pass check and scrub
   again with the other files intact.
+- `tests/lvm.sh <dir>` writes PVs with the LVM tools (also one whose metadata wraps around the end
+  of the metadata area) and checks that `lvm-meta` reads the volume group of `vgcfgbackup`.
 - `tests/coherence.sh <dir>` writes an image of a btrfs under write load and checks it with
   `btrfs check`, scrub and file hashes.
 

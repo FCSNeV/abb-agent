@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abb-agent", "crates/abb-proto", "crates/abb-restore", "crates/btrfs-image", "crates/ext-image"]
+members = ["crates/abb-agent", "crates/abb-proto", "crates/abb-restore", "crates/btrfs-image", "crates/ext-image", "crates/lvm-meta"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,7 @@ license = "GPL-3.0-or-later"
 abb-proto = { path = "crates/abb-proto" }
 btrfs-image = { path = "crates/btrfs-image" }
 ext-image = { path = "crates/ext-image" }
+lvm-meta = { path = "crates/lvm-meta" }
 
 [profile.release]
 lto = true
