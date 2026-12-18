@@ -132,30 +132,93 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Checks, before anything is written, that the LVM tools are there and that no volume group or
-/// PV known to this system has the name or UUID of one to create (the original disk still
-/// attached, or the rescue system's own).
-pub fn preflight(targets: &[Target]) -> Result<(), String> {
-    if targets.is_empty() {
-        return Ok(());
+/// The LVM tools a restore of a volume group runs.
+const TOOLS: [&str; 5] = ["pvs", "vgs", "pvcreate", "vgcfgrestore", "vgchange"];
+
+fn in_path(tool: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
+}
+
+/// Disk holding the block device `dev` ("/dev/sda3" → "sda", "/dev/sda" → "sda").
+fn disk_of(dev: &str) -> String {
+    let real = std::fs::canonicalize(dev).unwrap_or_else(|_| PathBuf::from(dev));
+    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let sys = Path::new("/sys/class/block").join(&name);
+    if sys.join("partition").exists()
+        && let Some(parent) = std::fs::canonicalize(&sys).ok().and_then(|p| p.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()))
+    {
+        return parent;
     }
-    let vgs = run("vgs", &["--noheadings", "-o", "vg_name,vg_uuid"])?;
-    let pvs = run("pvs", &["--noheadings", "-o", "pv_name,pv_uuid"])?;
+    name
+}
+
+/// A PV as `pvs` lists it: device, PV UUID, VG name and UUID (empty for a PV of no VG).
+#[derive(Debug, PartialEq)]
+struct Pv {
+    dev: String,
+    uuid: String,
+    vg: String,
+    vg_uuid: String,
+}
+
+fn parse_pvs(out: &str) -> Vec<Pv> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.trim().split('|').map(str::trim).collect();
+            let [dev, uuid, vg, vg_uuid] = f.as_slice() else { return None };
+            Some(Pv { dev: dev.to_string(), uuid: uuid.to_string(), vg: vg.to_string(), vg_uuid: vg_uuid.to_string() })
+        })
+        .collect()
+}
+
+/// Why a volume group of `targets` cannot be created next to the PVs found (`pvs`), if so: a
+/// volume group or PV with its name or UUID on a disk that is not restored (the original disk still
+/// attached, or the rescue system's own). Those on the restored disks (`target_disks`) are about
+/// to be overwritten and do not count.
+fn conflicts(targets: &[Target], pvs: &[Pv], target_disks: &[String], disk_of: impl Fn(&str) -> String) -> Result<(), String> {
     for t in targets {
-        for line in vgs.lines() {
-            let mut w = line.split_whitespace();
-            let (name, uuid) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
-            if name == t.vg.name || uuid == t.vg.uuid {
-                return Err(format!(
-                    "a volume group {name} ({uuid}) is already active here, with the name or UUID of the one to restore: detach the disk holding it (the original disk?), or deactivate it with `vgchange -an {name}`"
-                ));
+        for pv in pvs {
+            let named = (!pv.vg.is_empty() && pv.vg == t.vg.name) || (!pv.vg_uuid.is_empty() && pv.vg_uuid == t.vg.uuid);
+            if !named && pv.uuid != t.vg.pv_uuid {
+                continue;
             }
-        }
-        if let Some(line) = pvs.lines().find(|l| l.split_whitespace().nth(1) == Some(t.vg.pv_uuid.as_str())) {
-            return Err(format!("a PV with the UUID of the one to restore is here: {}: detach that disk", line.trim()));
+            // A volume group counts as being restored over only if all its PVs are.
+            let all_restored = pvs
+                .iter()
+                .filter(|o| if pv.vg_uuid.is_empty() { o.dev == pv.dev } else { o.vg_uuid == pv.vg_uuid })
+                .all(|o| target_disks.contains(&disk_of(&o.dev)));
+            if all_restored {
+                continue;
+            }
+            return Err(if named {
+                format!(
+                    "a volume group {} ({}) on {} has the name or UUID of the one to restore, on a disk that is not restored: detach that disk (the original disk?)",
+                    pv.vg, pv.vg_uuid, pv.dev
+                )
+            } else {
+                format!("{} carries a PV with the UUID of the one to restore, on a disk that is not restored: detach that disk", pv.dev)
+            });
         }
     }
     Ok(())
+}
+
+/// Checks, before anything is written, that the LVM tools are there and that no volume group or
+/// PV with the name or UUID of one to create is on a disk outside the restore.
+pub fn preflight(targets: &[Target], locals: &[LocalDisk], plan: &Plan) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let missing: Vec<&str> = TOOLS.iter().copied().filter(|t| !in_path(t)).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "this backup has LVM volume groups, and restoring them needs the LVM tools: {} not found (install lvm2)",
+            missing.join(", ")
+        ));
+    }
+    let pvs = parse_pvs(&run("pvs", &["--noheadings", "--separator", "|", "-o", "pv_name,pv_uuid,vg_name,vg_uuid"])?);
+    let target_disks: Vec<String> = plan.disks.iter().flatten().map(|&j| locals[j].name.clone()).collect();
+    conflicts(targets, &pvs, &target_disks, disk_of)
 }
 
 /// Creates the volume group of `t` on its restored partition and activates it.
@@ -200,6 +263,36 @@ mod tests {
 
     fn plan(mode: Mode, disks: Vec<Option<usize>>) -> Plan {
         Plan { mode, disks, volumes: vec![], grow: false, efi_fallback: false, exclude_subvolumes: vec![] }
+    }
+
+    #[test]
+    fn same_disk_or_another_disk() {
+        let v = version();
+        let p = plan(Mode::Device, vec![Some(0)]);
+        let t = targets(&v, &p);
+        let vg = &v.volume_groups[0];
+        let disk = |d: &str| d.trim_start_matches("/dev/").trim_end_matches(char::is_numeric).to_string();
+        let pv = |dev: &str| Pv { dev: dev.into(), uuid: vg.pv_uuid.clone(), vg: vg.name.clone(), vg_uuid: vg.uuid.clone() };
+        // The old volume group on the disk being restored over: overwritten, no conflict.
+        assert!(conflicts(&t, &[pv("/dev/sda3")], &["sda".into()], disk).is_ok());
+        // The same on another disk (the original still attached): refused.
+        assert!(conflicts(&t, &[pv("/dev/sdb3")], &["sda".into()], disk).unwrap_err().contains("/dev/sdb3"));
+        // Only the name in common, on another disk: refused too.
+        let other = Pv { dev: "/dev/sdb2".into(), uuid: "x".into(), vg: vg.name.clone(), vg_uuid: "y".into() };
+        assert!(conflicts(&t, &[other], &["sda".into()], disk).unwrap_err().contains("name or UUID"));
+        // A volume group with PVs on both: refused.
+        assert!(conflicts(&t, &[pv("/dev/sda3"), pv("/dev/sdb1")], &["sda".into()], disk).is_err());
+        // Unrelated volume groups and PVs of no VG do not matter.
+        let unrelated = Pv { dev: "/dev/sdc1".into(), uuid: "z".into(), vg: "data".into(), vg_uuid: "w".into() };
+        let orphan = Pv { dev: "/dev/sdd".into(), uuid: "o".into(), vg: String::new(), vg_uuid: String::new() };
+        assert!(conflicts(&t, &[unrelated, orphan], &["sda".into()], disk).is_ok());
+        assert_eq!(
+            parse_pvs("  /dev/sda3|Pvpvpv-1|ubuntu-vg|Vgvgvg-1\n  /dev/sdd|Oooooo-1||\n"),
+            [
+                Pv { dev: "/dev/sda3".into(), uuid: "Pvpvpv-1".into(), vg: "ubuntu-vg".into(), vg_uuid: "Vgvgvg-1".into() },
+                Pv { dev: "/dev/sdd".into(), uuid: "Oooooo-1".into(), vg: String::new(), vg_uuid: String::new() },
+            ]
+        );
     }
 
     /// The metadata given to `vgcfgrestore` is the volume group of the spec, with its UUIDs, the

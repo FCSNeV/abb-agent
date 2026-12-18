@@ -212,7 +212,7 @@ pub fn run(
     let Layout { mut jobs, targets, tables } = layout(v, plan, locals)?;
     // Volume groups to create once the disks are written: checked now, before anything is.
     let lvm_targets = crate::lvm::targets(v, plan);
-    crate::lvm::preflight(&lvm_targets)?;
+    crate::lvm::preflight(&lvm_targets, locals, plan)?;
     let specials = if plan.exclude_subvolumes.is_empty() { vec![] } else { carve(&mut jobs, v) };
     let mode = plan.mode.code();
     let start = |s: &mut Server, ranges: &[Range]| s.start(task.device_id, task.task_id, v.id, mode, &crate::local::machine_uuid(), ranges);
