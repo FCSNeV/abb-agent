@@ -31,25 +31,37 @@ fn picker_fs(fs: &Fs) -> &'static str {
     }
 }
 
-/// Mounted volumes of the internal disks: one entry per filesystem, under its main mount path.
+/// Mounted volumes of the internal disks: one entry per filesystem, under its main mount path,
+/// for partitions and for the logical volumes backed up as images of their own (`is_dynamic_volume`,
+/// as the official agent calls them).
 fn volumes() -> Vec<Value> {
+    let entry = |p: &disk::Partition, dynamic: bool| {
+        let (total, free) = statvfs(&p.mount_path).unwrap_or((0, 0));
+        Value::map([
+            ("file_system", Value::str(picker_fs(&p.fs))),
+            ("free_size", Value::Int(free)),
+            ("is_dir", Value::Int(1)),
+            ("is_dynamic_volume", Value::Int(dynamic as u64)),
+            ("is_system_drive", Value::Int((p.mount_path == "/") as u64)),
+            ("name", Value::str(p.mount_path.clone())),
+            ("path", Value::str(p.mount_path.clone())),
+            ("total_size", Value::Int(total)),
+            ("used_size", Value::Int(total.saturating_sub(free))),
+            ("volume_name", Value::str(p.fs_uuid.clone())),
+        ])
+    };
+    let listed = |p: &&disk::Partition| !p.mount_path.is_empty() && !picker_fs(&p.fs).is_empty();
     let mut out = Vec::new();
     for name in disk::internal_disks().unwrap_or_default() {
         let Ok(d) = disk::scan(&name) else { continue };
-        for p in d.partitions.iter().filter(|p| !p.mount_path.is_empty() && !picker_fs(&p.fs).is_empty()) {
-            let (total, free) = statvfs(&p.mount_path).unwrap_or((0, 0));
-            out.push(Value::map([
-                ("file_system", Value::str(picker_fs(&p.fs))),
-                ("free_size", Value::Int(free)),
-                ("is_dir", Value::Int(1)),
-                ("is_dynamic_volume", Value::Int(0)),
-                ("is_system_drive", Value::Int((p.mount_path == "/") as u64)),
-                ("name", Value::str(p.mount_path.clone())),
-                ("path", Value::str(p.mount_path.clone())),
-                ("total_size", Value::Int(total)),
-                ("used_size", Value::Int(total.saturating_sub(free))),
-                ("volume_name", Value::str(p.fs_uuid.clone())),
-            ]));
+        for p in d.partitions.iter().filter(listed) {
+            out.push(entry(p, false));
+        }
+        for pv in d.partitions.iter().filter(|p| p.fs == Fs::Lvm) {
+            let Ok(l) = disk::lvm(&d, pv) else { continue };
+            for p in l.lvs.iter().flat_map(|lv| lv.partitions.iter()).filter(listed) {
+                out.push(entry(p, true));
+            }
         }
     }
     out
